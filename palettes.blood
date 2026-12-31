@@ -1,0 +1,261 @@
+namespace codepic
+
+/// Coding symbol sets used to represent image luminance and structure.
+@derive(Copy, Eq, Show)
+pub enum Palette {
+    Syntax,
+    Brackets,
+    Binary,
+    Hex,
+    Edges,
+    Code,
+    Blocks,
+}
+
+/// Color rendering themes applied on top of photo luminance/RGB.
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    Truecolor,
+    Matrix,
+    Amber,
+    Cyber,
+    Blood,
+    Mono,
+}
+
+/// RGB color tuple for a single rendered symbol cell.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+pub fn Palette.name(p: Palette) -> str {
+    match p {
+        .Syntax => "syntax",
+        .Brackets => "brackets",
+        .Binary => "binary",
+        .Hex => "hex",
+        .Edges => "edges",
+        .Code => "code",
+        .Blocks => "blocks",
+    }
+}
+
+pub fn Palette.parse(s: str) -> Option<Palette> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    match lo {
+        "syntax" | "code-syntax" => .Some(.Syntax),
+        "brackets" | "logic" => .Some(.Brackets),
+        "binary" | "bin" | "01" => .Some(.Binary),
+        "hex" | "hexadecimal" => .Some(.Hex),
+        "edges" | "edge" | "sketch" => .Some(.Edges),
+        "code" | "source" | "blood" => .Some(.Code),
+        "blocks" | "ascii" | "dense" => .Some(.Blocks),
+        _ => .None,
+    }
+}
+
+pub fn Palette.all() -> Vec<Palette> {
+    [.Syntax, .Brackets, .Binary, .Hex, .Edges, .Code, .Blocks]
+}
+
+/// Ordered ASCII ramp from sparse (dark) to dense (bright).
+pub fn Palette.ramp(p: Palette) -> str {
+    match p {
+        .Syntax => " .,:;=+-*/<>[]{}()#@&%$",
+        .Brackets => " .:|/\\~+=<>(){}[]#%@",
+        .Binary => " 01",
+        .Hex => " .0123456789abcdefABCDEF#",
+        .Edges => " .,-~:+*#%@",
+        .Code => " .,:;+-*/=<>{}[]()#@$",
+        .Blocks => " .:-=+*#%@",
+    }
+}
+
+/// Source code snippet woven into the image in `Palette.Code` mode.
+pub const CODE_SNIPPET: str = "pub fn render(img: Image, t: f64) -> Grid { let edge = sobel(px); for y in 0..h { for x in 0..w { let sym = ramp[lum]; emit(sym, rgb) } } } needs { Fs, Clock } match mode { .Matrix => rain(t), .Wave => ripple(t), .Glitch => tear(t), _ => scan(t) } "
+
+/// Returns the ASCII byte representing a normalized luminance `0..=255`,
+/// optionally overriding with a Sobel edge glyph for `Palette.Edges` or
+/// streaming real source code bytes for `Palette.Code`.
+pub fn pick_symbol(
+    p: Palette,
+    lum: u8,
+    edge: u8,
+    edge_dir: u8,
+    x: u32,
+    y: u32,
+    w: u32,
+    invert: bool,
+) -> u8 {
+    let eff_lum = if invert { 255 - lum } else { lum }
+    match p {
+        .Edges => {
+            if edge >= 52 {
+                return edge_glyph(edge_dir)
+            }
+            sample_ramp(p.ramp(), eff_lum)
+        },
+        .Code => {
+            if eff_lum < 28 {
+                return ' '
+            }
+            let len = CODE_SNIPPET.len()
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) % len
+            let ch = CODE_SNIPPET.byte(idx)
+            if ch == ' ' {
+                sample_ramp(p.ramp(), eff_lum)
+            } else {
+                ch
+            }
+        },
+        _ => sample_ramp(p.ramp(), eff_lum),
+    }
+}
+
+pub fn edge_glyph(dir: u8) -> u8 {
+    match dir {
+        0 => '-',
+        1 => '|',
+        2 => '/',
+        _ => '\\',
+    }
+}
+
+pub fn sample_ramp(ramp: str, lum: u8) -> u8 {
+    let n = ramp.len()
+    if n == 0 {
+        return ' '
+    }
+    let idx = (lum.to_u64() * (n - 1)) / 255
+    ramp.byte(idx)
+}
+
+/// Random coding glyph used during rain, scramble, and glitch frames.
+pub fn chaos_symbol(hash: u64, p: Palette) -> u8 {
+    match p {
+        .Binary => {
+            if (hash & 1) == 0 { '0' } else { '1' }
+        },
+        .Hex => {
+            let digits = "0123456789abcdef"
+            digits.byte(hash % digits.len())
+        },
+        _ => {
+            let pool = "{}[]()<>:=+-*/&|!?#$%@;^~01"
+            pool.byte(hash % pool.len())
+        },
+    }
+}
+
+pub fn Theme.name(t: Theme) -> str {
+    match t {
+        .Truecolor => "truecolor",
+        .Matrix => "matrix",
+        .Amber => "amber",
+        .Cyber => "cyber",
+        .Blood => "blood",
+        .Mono => "mono",
+    }
+}
+
+pub fn Theme.parse(s: str) -> Option<Theme> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    match lo {
+        "truecolor" | "rgb" | "color" | "original" => .Some(.Truecolor),
+        "matrix" | "green" | "hacker" => .Some(.Matrix),
+        "amber" | "crt" | "retro" => .Some(.Amber),
+        "cyber" | "cyberpunk" | "neon" => .Some(.Cyber),
+        "blood" | "red" | "crimson" => .Some(.Blood),
+        "mono" | "gray" | "grey" | "bw" => .Some(.Mono),
+        _ => .None,
+    }
+}
+
+pub fn Theme.all() -> Vec<Theme> {
+    [.Truecolor, .Matrix, .Amber, .Cyber, .Blood, .Mono]
+}
+
+pub fn clamp_u8_i64(v: i64) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v.to_u8()
+    }
+}
+
+pub fn scale_rgb(c: Rgb, factor: f64) -> Rgb {
+    let f = if factor < 0.0 { 0.0 } else if factor > 2.5 { 2.5 } else { factor }
+    Rgb {
+        r: clamp_u8_i64((c.r.to_f64() * f).to_i64()),
+        g: clamp_u8_i64((c.g.to_f64() * f).to_i64()),
+        b: clamp_u8_i64((c.b.to_f64() * f).to_i64()),
+    }
+}
+
+pub fn lerp_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let u = std.f64.clamp(t, 0.0, 1.0)
+    Rgb {
+        r: clamp_u8_i64(std.f64.lerp(a.r.to_f64(), b.r.to_f64(), u).to_i64()),
+        g: clamp_u8_i64(std.f64.lerp(a.g.to_f64(), b.g.to_f64(), u).to_i64()),
+        b: clamp_u8_i64(std.f64.lerp(a.b.to_f64(), b.b.to_f64(), u).to_i64()),
+    }
+}
+
+/// Maps a photo cell's RGB + luminance into the selected color theme.
+pub fn theme_rgb(theme: Theme, r: u8, g: u8, b: u8, lum: u8) -> Rgb {
+    let l = lum.to_f64() / 255.0
+    match theme {
+        .Truecolor => {
+            // Slight lift so symbols stay vivid against dark backgrounds.
+            let boost = 0.85 + 0.35 * l
+            scale_rgb(Rgb { r: r, g: g, b: b }, boost)
+        },
+        .Matrix => {
+            let hi = Rgb { r: 165, g: 255, b: 190 }
+            let mid = Rgb { r: 0, g: 235, b: 85 }
+            let lo = Rgb { r: 0, g: 45, b: 18 }
+            if l > 0.72 {
+                lerp_rgb(mid, hi, (l - 0.72) / 0.28)
+            } else {
+                lerp_rgb(lo, mid, l / 0.72)
+            }
+        },
+        .Amber => {
+            let hi = Rgb { r: 255, g: 235, b: 165 }
+            let mid = Rgb { r: 255, g: 165, b: 25 }
+            let lo = Rgb { r: 58, g: 24, b: 4 }
+            if l > 0.74 {
+                lerp_rgb(mid, hi, (l - 0.74) / 0.26)
+            } else {
+                lerp_rgb(lo, mid, l / 0.74)
+            }
+        },
+        .Cyber => {
+            let mag = Rgb { r: 255, g: 55, b: 195 }
+            let cyn = Rgb { r: 40, g: 240, b: 255 }
+            let dark = Rgb { r: 20, g: 12, b: 45 }
+            let tint = (r.to_f64() - b.to_f64() + 255.0) / 510.0
+            let neon = lerp_rgb(cyn, mag, tint)
+            lerp_rgb(dark, neon, std.f64.clamp(l * 1.15, 0.0, 1.0))
+        },
+        .Blood => {
+            let bone = Rgb { r: 255, g: 215, b: 205 }
+            let crimson = Rgb { r: 220, g: 28, b: 48 }
+            let ash = Rgb { r: 32, g: 8, b: 14 }
+            if l > 0.75 {
+                lerp_rgb(crimson, bone, (l - 0.75) / 0.25)
+            } else {
+                lerp_rgb(ash, crimson, l / 0.75)
+            }
+        },
+        .Mono => {
+            let v = clamp_u8_i64((l * 255.0).to_i64())
+            Rgb { r: v, g: v, b: v }
+        },
+    }
+}

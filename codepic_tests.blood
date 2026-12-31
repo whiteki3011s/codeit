@@ -1,0 +1,103 @@
+namespace codepic
+
+test "palettes parse and pick expected symbols" {
+    assert Palette.parse("syntax") == .Some(.Syntax)
+    assert Palette.parse("EDGES") == .Some(.Edges)
+    assert Palette.parse("01") == .Some(.Binary)
+    assert Palette.parse("nope") == .None
+
+    assert pick_symbol(.Binary, 0, 0, 0, 0, 0, 10, false) == ' '
+    assert pick_symbol(.Binary, 255, 0, 0, 0, 0, 10, false) == '1'
+    assert pick_symbol(.Binary, 0, 0, 0, 0, 0, 10, true) == '1'
+    // Strong edge overrides luminance ramp in Edges palette.
+    assert pick_symbol(.Edges, 10, 120, 0, 1, 1, 10, false) == '-'
+    assert pick_symbol(.Edges, 10, 120, 1, 1, 1, 10, false) == '|'
+    assert pick_symbol(.Edges, 10, 120, 2, 1, 1, 10, false) == '/'
+    assert pick_symbol(.Edges, 10, 120, 3, 1, 1, 10, false) == '\\'
+}
+
+test "themes parse and transform colors" {
+    assert Theme.parse("matrix") == .Some(.Matrix)
+    assert Theme.parse("CRT") == .Some(.Amber)
+    assert Theme.parse("crimson") == .Some(.Blood)
+
+    let m = theme_rgb(.Matrix, 200, 10, 10, 180)
+    assert m.g > m.r && m.g > m.b
+
+    let b = theme_rgb(.Blood, 20, 200, 20, 180)
+    assert b.r > b.g && b.r > b.b
+
+    let mono = theme_rgb(.Mono, 255, 0, 0, 128)
+    assert mono.r == mono.g && mono.g == mono.b
+}
+
+test "png decode and resize pipeline builds code grid with edges" {
+    // Construct a sharp vertical black/white split PNG in memory using `image`.
+    let w: u32 = 32
+    let h: u32 = 16
+    let pixels: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let v: u8 = if x < w / 2 { 0 } else { 255 }
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(255)
+        }
+    }
+    let img = image.Image { w: w, h: h, pixels: pixels }
+    let png = image.png_encode(img)?
+    let grid = grid_from_image_bytes(png, 16, 0.5, 1.0)?
+
+    assert grid.w == 16
+    assert grid.h >= 6
+    let left = grid.at(0, 2)
+    let right = grid.at(15, 2)
+    let seam = grid.at(8, 2)
+    assert left.lum < 20
+    assert right.lum > 235
+    // Vertical seam must produce strong edge magnitude with vertical tangent '|'.
+    assert seam.edge > 80
+    assert seam.edge_dir == 1
+}
+
+test "all eight animations produce complete frames" {
+    let grid = generate_sample_grid(36, 0.52)
+    let expected = grid.w.to_u64() * grid.h.to_u64()
+    let modes = AnimMode.all()
+    assert modes.len() == 8
+
+    for m in modes {
+        let cfg = RenderConfig { mode: m, palette: .Syntax, theme: .Truecolor, invert: false }
+        let frame = render_frame(grid, cfg, 1.25, 18)
+        assert frame.len() == expected
+        let plain = frame_to_plain(grid.w, grid.h, frame)?
+        assert plain.len() > expected
+        let ansi = frame_to_ansi(grid.w, grid.h, frame, "test")?
+        assert ansi.contains("\x1b[38;2;")
+    }
+}
+
+test "html studio export embeds grid and config" {
+    let grid = generate_sample_grid(28, 0.52)
+    let cfg = RenderConfig { mode: .Glitch, palette: .Edges, theme: .Cyber, invert: false }
+    let html = export_html(grid, cfg, "planet.png")?
+    assert html.contains("<!doctype html>")
+    assert html.contains("INITIAL_DATA = {\"label\":\"planet.png\"")
+    assert html.contains("mode:\"glitch\"")
+    assert html.contains("palette:\"edges\"")
+    assert html.contains("theme:\"cyber\"")
+    assert html.contains("requestAnimationFrame")
+}
+
+test "cli arg parser handles flags and input path" {
+    let args = ["photo.png", "--mode", "wave", "--palette", "code", "--theme", "blood", "--cols", "80", "--invert", "-o", "out.html"]
+    let opts = parse_args(args)?
+    assert opts.input_path == .Some("photo.png")
+    assert opts.mode == .Wave
+    assert opts.palette == .Code
+    assert opts.theme == .Blood
+    assert opts.cols == 80
+    assert opts.invert
+    assert opts.export_html_path == .Some("out.html")
+}

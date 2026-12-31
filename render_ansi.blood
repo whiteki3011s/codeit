@@ -1,0 +1,85 @@
+namespace codepic
+
+/// Renders a single frame as plain ASCII text (no ANSI escape codes).
+pub fn frame_to_plain(w: u32, h: u32, cells: [FrameCell]) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() + h.to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let c = cells[y.to_u64() * w.to_u64() + x.to_u64()]
+            b.push_byte(c.ch)
+        }
+        b.push_byte('\n')
+    }
+    b.to_str()?
+}
+
+/// Renders a single frame with 24-bit truecolor ANSI foreground escapes,
+/// coalescing adjacent cells with the same RGB color for compact fast output.
+pub fn frame_to_ansi(w: u32, h: u32, cells: [FrameCell], header: str) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() * 10 + 256)
+    b.push_str("\x1b[H")
+    if !header.is_empty() {
+        b.push_str("\x1b[38;2;130;145;175m")
+        b.push_str(header)
+        b.push_str("\x1b[0m\x1b[K\n")
+    }
+    for y in 0..h {
+        let has_prev = false
+        let prev_r: u8 = 0
+        let prev_g: u8 = 0
+        let prev_b: u8 = 0
+        for x in 0..w {
+            let c = cells[y.to_u64() * w.to_u64() + x.to_u64()]
+            if c.ch == ' ' {
+                b.push_byte(' ')
+            } else {
+                if !has_prev || c.r != prev_r || c.g != prev_g || c.b != prev_b {
+                    b.push_str("\x1b[38;2;")
+                    b.push_u64(c.r.to_u64())
+                    b.push_byte(';')
+                    b.push_u64(c.g.to_u64())
+                    b.push_byte(';')
+                    b.push_u64(c.b.to_u64())
+                    b.push_byte('m')
+                    prev_r = c.r
+                    prev_g = c.g
+                    prev_b = c.b
+                    has_prev = true
+                }
+                b.push_byte(c.ch)
+            }
+        }
+        b.push_str("\x1b[0m\x1b[K\n")
+    }
+    b.to_str()?
+}
+
+/// Plays the animated code conversion live inside the terminal.
+pub fn play_terminal(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    fps: u64,
+    frames: u64,
+    label: str,
+) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let safe_fps = if fps == 0 { 15 } else if fps > 60 { 60 } else { fps }
+    let frame_ms = (1000 / safe_fps).to_i64()
+    let dt = 1.0 / safe_fps.to_f64()
+
+    // Enter alternate screen and hide cursor for flicker-free animation.
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[2J\x1b[?25l")?
+    defer {
+        std.sys.Stdio.write_out("\x1b[0m\x1b[?25h\x1b[?1049l") catch {
+            e => std.sys.Stdio.eprintln("warning: failed to restore terminal: $e")
+        }
+    }
+
+    for i in 0..frames {
+        let t = i.to_f64() * dt
+        let frame = render_frame(grid, cfg, t, i)
+        let status = "codepic  ${label}  |  mode:${cfg.mode.name()}  palette:${cfg.palette.name()}  theme:${cfg.theme.name()}  ${grid.w}x${grid.h}  frame:${i + 1}/${frames}"
+        let out = frame_to_ansi(grid.w, grid.h, frame, status)?
+        std.sys.Stdio.write_out(out)?
+        std.sys.Clock.sleep(std.time.millis(frame_ms))
+    }
+}

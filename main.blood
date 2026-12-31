@@ -1,0 +1,295 @@
+namespace codepic
+
+pub struct CliOptions {
+    pub input_path: Option<str> = .None,
+    pub export_html_path: Option<str> = .None,
+    pub export_text_path: Option<str> = .None,
+    pub mode: AnimMode = .Matrix,
+    pub palette: Palette = .Syntax,
+    pub theme: Theme = .Truecolor,
+    pub cols: u32 = 96,
+    pub cols_explicit: bool = false,
+    pub fps: u64 = 18,
+    pub frames: u64 = 120,
+    pub contrast: f64 = 1.15,
+    pub invert: bool = false,
+    pub once: bool = false,
+    pub help: bool = false,
+}
+
+pub fn usage() -> str {
+    let mode_list = format_modes()
+    let palette_list = format_palettes()
+    let theme_list = format_themes()
+    """
+    codepic — Photo to Code Animation Converter (built in Blood)
+
+    Usage:
+      blood run -- [IMAGE] [OPTIONS]
+
+    If no IMAGE is provided, a procedural ringed-planet cyber scene is used.
+    Supported formats (via Blood's pure `image` package):
+      PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF
+
+    Options:
+      --mode, -m NAME       Animation mode (default: matrix)
+                            $mode_list
+      --palette, -p NAME    Coding symbol palette (default: syntax)
+                            $palette_list
+      --theme, -t NAME      Color theme (default: truecolor)
+                            $theme_list
+      --cols, -c N          Output width in character columns (12..240, default: 96)
+      --contrast F          Luminance contrast multiplier (0.4..2.5, default: 1.15)
+      --invert              Invert dark/light symbol mapping
+      --fps N               Terminal animation FPS (1..60, default: 18)
+      --frames N            Number of terminal animation frames (default: 120)
+      --once                Print a single static code frame to stdout and exit
+      --export, -o FILE     Export a standalone interactive HTML5 Canvas Studio file
+      --text FILE           Save a single plain-text code snapshot to FILE
+      --help, -h            Show this help message
+
+    Examples:
+      blood run -- --export studio.html
+      blood run -- photo.png --mode glitch --palette edges --theme cyber --export out.html
+      blood run -- photo.jpg --mode matrix --palette binary --theme matrix --frames 90
+      blood run -- photo.png --once --cols 80 --palette syntax
+    """
+}
+
+priv fn format_modes() -> str {
+    let names: Vec<str> = Vec.new()
+    for m in AnimMode.all() { names.push(m.name()) }
+    std.text.join(names, " | ")
+}
+
+priv fn format_palettes() -> str {
+    let names: Vec<str> = Vec.new()
+    for p in Palette.all() { names.push(p.name()) }
+    std.text.join(names, " | ")
+}
+
+priv fn format_themes() -> str {
+    let names: Vec<str> = Vec.new()
+    for th in Theme.all() { names.push(th.name()) }
+    std.text.join(names, " | ")
+}
+
+pub fn parse_args(args: [str]) -> CliOptions fails { std.Malformed } {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-h" | "--help" => {
+                opts.help = true
+                i += 1
+            },
+            "--invert" => {
+                opts.invert = true
+                i += 1
+            },
+            "--once" => {
+                opts.once = true
+                i += 1
+            },
+            "-m" | "--mode" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                let .Some(m) = AnimMode.parse(args[i + 1]) else { fail std.Malformed { at: i + 1 } }
+                opts.mode = m
+                i += 2
+            },
+            "-p" | "--palette" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                let .Some(p) = Palette.parse(args[i + 1]) else { fail std.Malformed { at: i + 1 } }
+                opts.palette = p
+                i += 2
+            },
+            "-t" | "--theme" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                let .Some(th) = Theme.parse(args[i + 1]) else { fail std.Malformed { at: i + 1 } }
+                opts.theme = th
+                i += 2
+            },
+            "-c" | "--cols" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                let n = std.num.parse_u64(args[i + 1]) catch { _ => fail std.Malformed { at: i + 1 } }
+                opts.cols = if n < 12 { 12 } else if n > 240 { 240 } else { n.to_u32() }
+                opts.cols_explicit = true
+                i += 2
+            },
+            "--contrast" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                opts.contrast = std.num.parse_f64(args[i + 1])?
+                i += 2
+            },
+            "--fps" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                opts.fps = std.num.parse_u64(args[i + 1]) catch { _ => fail std.Malformed { at: i + 1 } }
+                i += 2
+            },
+            "--frames" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                opts.frames = std.num.parse_u64(args[i + 1]) catch { _ => fail std.Malformed { at: i + 1 } }
+                i += 2
+            },
+            "-o" | "--export" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                opts.export_html_path = .Some(args[i + 1].clone())
+                i += 2
+            },
+            "--text" => {
+                if i + 1 >= args.len() { fail std.Malformed { at: i } }
+                opts.export_text_path = .Some(args[i + 1].clone())
+                i += 2
+            },
+            _ => {
+                if a.starts_with("-") {
+                    fail std.Malformed { at: i }
+                }
+                opts.input_path = .Some(a.clone())
+                i += 1
+            },
+        }
+    }
+    opts
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let opts = parse_args(args) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: invalid command-line arguments\n")
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+    }
+
+    if opts.help {
+        std.sys.Stdio.write_out("${usage()}\n") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: $e")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    let label: str = match opts.input_path {
+        .Some(p) => p.clone(),
+        .None => "sample-planet",
+    }
+
+    let effective_cols = if !opts.cols_explicit && opts.export_html_path is .Some(_) {
+        180
+    } else {
+        opts.cols
+    }
+
+    let grid = match opts.input_path {
+        .Some(path) => {
+            let raw = std.sys.Fs.read(path) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: could not read '$path': $e")
+                    return 1
+                }
+            }
+            grid_from_image_bytes(raw, effective_cols, 0.52, opts.contrast) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: could not decode image '$path': $e")
+                    return 1
+                }
+            }
+        },
+        .None => generate_sample_grid(effective_cols, 0.52),
+    }
+
+    let cfg = RenderConfig {
+        mode: opts.mode,
+        palette: opts.palette,
+        theme: opts.theme,
+        invert: opts.invert,
+    }
+
+    let wrote_output = false
+
+    if opts.export_html_path is .Some(out_path) {
+        let html = export_html(grid, cfg, label) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to build HTML export")
+                return 1
+            }
+        }
+        std.sys.Fs.write(out_path, std.bytes.of_str(html)) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: could not write '$out_path': $e")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("Exported interactive studio: $out_path (${grid.w}x${grid.h} grid, mode=${cfg.mode.name()}, palette=${cfg.palette.name()}, theme=${cfg.theme.name()})\n") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: $e")
+                return 1
+            }
+        }
+        wrote_output = true
+    }
+
+    if opts.export_text_path is .Some(txt_path) {
+        let static_cfg = RenderConfig { mode: .Pulse, palette: opts.palette, theme: opts.theme, invert: opts.invert }
+        let frame = render_frame(grid, static_cfg, 1.5, 0)
+        let plain = frame_to_plain(grid.w, grid.h, frame) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to render plain text")
+                return 1
+            }
+        }
+        std.sys.Fs.write(txt_path, std.bytes.of_str(plain)) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: could not write '$txt_path': $e")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("Saved text frame: $txt_path\n") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: $e")
+                return 1
+            }
+        }
+        wrote_output = true
+    }
+
+    if opts.once {
+        let static_cfg = RenderConfig { mode: .Pulse, palette: opts.palette, theme: opts.theme, invert: opts.invert }
+        let frame = render_frame(grid, static_cfg, 0.8, 0)
+        let ansi = frame_to_ansi(grid.w, grid.h, frame, "") catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to encode ANSI frame")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(ansi) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: stdout write failed: $e")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    if !wrote_output {
+        play_terminal(grid, cfg, opts.fps, opts.frames, label) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: terminal playback failed")
+                return 1
+            }
+        }
+    }
+
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

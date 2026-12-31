@@ -1,0 +1,6 @@
+Package {
+    name: "codepic"
+    version: "0.1.0"
+    entry: "codepic.main"
+    deps: [Dep { name: "image", source: .Blood }]
+}

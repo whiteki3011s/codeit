@@ -1,0 +1,240 @@
+namespace codepic
+
+/// Precomputed per-cell photo data ready for fast multi-mode code animation.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub lum: u8,
+    pub edge: u8,
+    /// Quantized edge direction: 0='-', 1='|', 2='/', 3='\\'.
+    pub edge_dir: u8,
+}
+
+/// Resampled image converted into a monospace-proportioned cell grid.
+pub struct CodeGrid {
+    pub w: u32,
+    pub h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cells: Vec<Cell>,
+}
+
+pub fn CodeGrid.at(g: CodeGrid, x: u32, y: u32) -> Cell {
+    g.cells[y.to_u64() * g.w.to_u64() + x.to_u64()]
+}
+
+pub fn compute_lum(r: u8, g: u8, b: u8) -> u8 {
+    let y = 0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()
+    clamp_u8_i64(y.to_i64())
+}
+
+/// Decodes an image buffer (PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF)
+/// and converts it into a monospace-aspect-corrected `CodeGrid` with Sobel edges.
+pub fn grid_from_image_bytes(
+    bytes: [u8],
+    target_cols: u32,
+    char_aspect: f64,
+    contrast: f64,
+) -> CodeGrid fails { image.Error } {
+    let img = image.decode(bytes, image.Caps.default())?
+    grid_from_image(img, target_cols, char_aspect, contrast)?
+}
+
+/// Converts a decoded `image.Image` into a `CodeGrid`.
+pub fn grid_from_image(
+    img: view image.Image,
+    target_cols: u32,
+    char_aspect: f64,
+    contrast: f64,
+) -> CodeGrid fails { image.Error } {
+    let cols = if target_cols < 12 { 12 } else if target_cols > 240 { 240 } else { target_cols }
+    let aspect = if char_aspect <= 0.1 { 0.52 } else { char_aspect }
+    let src_w = img.w
+    let src_h = img.h
+    let raw_rows = (src_h.to_f64() * cols.to_f64() * aspect) / src_w.to_f64()
+    let rows_i = raw_rows.to_i64()
+    let rows: u32 = if rows_i < 6 { 6 } else if rows_i > 160 { 160 } else { rows_i.to_u32() }
+    let small = image.resize(img, cols, rows)?
+    let grid = grid_from_rgba(small.pixels, cols, rows, src_w, src_h, contrast)
+    grid
+}
+
+/// Builds a `CodeGrid` directly from tightly packed RGBA8 pixels.
+pub fn grid_from_rgba(
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    src_w: u32,
+    src_h: u32,
+    contrast: f64,
+) -> CodeGrid {
+    let n = w.to_u64() * h.to_u64()
+    let lums: Vec<u8> = Vec.with_capacity(n)
+    let cells: Vec<Cell> = Vec.with_capacity(n)
+    let c_gain = std.f64.clamp(contrast, 0.4, 2.5)
+
+    for i in 0..n {
+        let base = i * 4
+        let a = rgba[base + 3].to_f64() / 255.0
+        // Composite transparent pixels over a dark studio background (#0b0e14).
+        let r_f = rgba[base].to_f64() * a + 11.0 * (1.0 - a)
+        let g_f = rgba[base + 1].to_f64() * a + 14.0 * (1.0 - a)
+        let b_f = rgba[base + 2].to_f64() * a + 20.0 * (1.0 - a)
+        let r = clamp_u8_i64(r_f.to_i64())
+        let g = clamp_u8_i64(g_f.to_i64())
+        let b = clamp_u8_i64(b_f.to_i64())
+        let raw_l = compute_lum(r, g, b).to_f64() / 255.0
+        let adj_l = std.f64.clamp((raw_l - 0.5) * c_gain + 0.5, 0.0, 1.0)
+        let lum = clamp_u8_i64((adj_l * 255.0).to_i64())
+        lums.push(lum)
+        cells.push(Cell { r: r, g: g, b: b, lum: lum, edge: 0, edge_dir: 0 })
+    }
+
+    // Sobel edge magnitude and quantized orientation pass.
+    for y in 0..h {
+        for x in 0..w {
+            let (mag, dir) = sobel_at(lums, w, h, x, y)
+            let idx = y.to_u64() * w.to_u64() + x.to_u64()
+            let cur = cells[idx]
+            cells[idx] = Cell {
+                r: cur.r,
+                g: cur.g,
+                b: cur.b,
+                lum: cur.lum,
+                edge: mag,
+                edge_dir: dir,
+            }
+        }
+    }
+
+    CodeGrid { w: w, h: h, src_w: src_w, src_h: src_h, cells: cells }
+}
+
+priv fn lum_clamped(lums: [u8], w: u32, h: u32, x: i64, y: i64) -> f64 {
+    let cx = if x < 0 { 0 } else if x >= w.to_i64() { w.to_i64() - 1 } else { x }
+    let cy = if y < 0 { 0 } else if y >= h.to_i64() { h.to_i64() - 1 } else { y }
+    lums[cy.to_u64() * w.to_u64() + cx.to_u64()].to_f64()
+}
+
+priv fn sobel_at(lums: [u8], w: u32, h: u32, x: u32, y: u32) -> (u8, u8) {
+    let xi = x.to_i64()
+    let yi = y.to_i64()
+    let tl = lum_clamped(lums, w, h, xi - 1, yi - 1)
+    let tc = lum_clamped(lums, w, h, xi, yi - 1)
+    let tr = lum_clamped(lums, w, h, xi + 1, yi - 1)
+    let ml = lum_clamped(lums, w, h, xi - 1, yi)
+    let mr = lum_clamped(lums, w, h, xi + 1, yi)
+    let bl = lum_clamped(lums, w, h, xi - 1, yi + 1)
+    let bc = lum_clamped(lums, w, h, xi, yi + 1)
+    let br = lum_clamped(lums, w, h, xi + 1, yi + 1)
+
+    let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
+    let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
+    let mag = std.f64.clamp(std.f64.hypot(gx, gy) * 0.45, 0.0, 255.0).to_u8()
+
+    // Tangent angle is perpendicular to gradient vector (gx, gy).
+    let ang = std.f64.atan2(gy, gx) + std.f64.HALF_PI
+    let norm = ang
+    if norm < 0.0 { norm = norm + std.f64.PI }
+    if norm >= std.f64.PI { norm = norm - std.f64.PI }
+    let deg = norm * (180.0 / std.f64.PI)
+    let dir: u8 = if deg < 22.5 || deg >= 157.5 {
+        0 // '-'
+    } else if deg < 67.5 {
+        3 // '\\'
+    } else if deg < 112.5 {
+        1 // '|'
+    } else {
+        2 // '/'
+    }
+    (mag, dir)
+}
+
+/// Generates a rich procedural RGBA artwork (ringed cyber planet over twilight
+/// mountains and starfield) so `codepic` looks stunning even with no photo arg.
+pub fn generate_sample_grid(cols: u32, char_aspect: f64) -> CodeGrid {
+    let w = if cols < 24 { 24 } else if cols > 180 { 180 } else { cols }
+    let h_i = (w.to_f64() * 0.58 * char_aspect).to_i64()
+    let h: u32 = if h_i < 16 { 16 } else { h_i.to_u32() }
+    let n = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+
+    for y in 0..h {
+        for x in 0..w {
+            let u = x.to_f64() / wf
+            let v = y.to_f64() / hf
+
+            // Twilight cosmic backdrop gradient.
+            let rf = 10.0 + 48.0 * std.f64.pow(v, 1.8) + 22.0 * std.f64.sin(u * 4.2)
+            let gf = 12.0 + 24.0 * std.f64.pow(1.0 - v, 2.0) + 18.0 * v
+            let bf = 34.0 + 95.0 * (1.0 - 0.55 * v) + 28.0 * std.f64.cos(u * 3.1)
+
+            // Crisp starfield.
+            let sh = std.rand.splitmix_word(0xC0DE57A2, y.to_u64() * 1009 + x.to_u64() * 131)
+            if v < 0.72 && (sh % 97) == 0 {
+                let s = 175.0 + (sh % 80).to_f64()
+                rf = s
+                gf = s * 0.96
+                bf = 255.0
+            }
+
+            // Ringed planet centered upper-middle.
+            let dx = (u - 0.50) * 1.48
+            let dy = (v - 0.39) * 1.05
+            let dist = std.f64.hypot(dx, dy)
+            let ring_x = dx * 0.92 + dy * 0.38
+            let ring_y = (-dx * 0.38 + dy * 0.92) * 3.4
+            let ring_d = std.f64.hypot(ring_x, ring_y)
+            let in_ring = ring_d > 0.34 && ring_d < 0.58 && (dist > 0.25 || ring_y > 0.0)
+
+            if dist < 0.26 {
+                let z = std.f64.sqrt(std.f64.max(0.0, 0.26 * 0.26 - dist * dist)) / 0.26
+                let light = std.f64.clamp(0.18 + 0.92 * ((-dx * 0.65 - dy * 0.55) / 0.26 + z * 0.85), 0.05, 1.0)
+                let band = 0.5 + 0.5 * std.f64.sin((dy * 26.0 + dx * 6.0))
+                rf = 40.0 + light * (185.0 + 45.0 * band)
+                gf = 25.0 + light * (95.0 + 75.0 * band)
+                bf = 85.0 + light * (145.0 - 40.0 * band)
+            } else if dist < 0.31 {
+                // Soft atmospheric rim glow.
+                let halo = (0.31 - dist) / 0.05
+                rf = rf + 65.0 * halo
+                gf = gf + 165.0 * halo
+                bf = bf + 210.0 * halo
+            }
+
+            if in_ring {
+                let stripe = 0.65 + 0.35 * std.f64.sin(ring_d * 58.0)
+                let blend = if dist > 0.26 { 0.82 } else { 0.58 }
+                rf = std.f64.lerp(rf, 245.0 * stripe, blend)
+                gf = std.f64.lerp(gf, 210.0 * stripe, blend)
+                bf = std.f64.lerp(bf, 155.0 * stripe, blend)
+            }
+
+            // Layered mountain silhouettes along the horizon.
+            let m1 = 0.68 + 0.09 * std.f64.sin(u * 9.5) + 0.05 * std.f64.cos(u * 21.0 + 1.2)
+            let m2 = 0.78 + 0.08 * std.f64.sin(u * 13.0 + 2.4) + 0.03 * std.f64.sin(u * 29.0)
+            if v > m2 {
+                rf = 18.0 + 30.0 * (1.0 - v)
+                gf = 45.0 + 110.0 * (1.0 - (v - m2))
+                bf = 72.0 + 120.0 * (1.0 - (v - m2))
+            } else if v > m1 {
+                let edge_h = std.f64.clamp(1.0 - (v - m1) * 14.0, 0.0, 1.0)
+                rf = 38.0 + 165.0 * edge_h
+                gf = 16.0 + 60.0 * edge_h
+                bf = 64.0 + 125.0 * edge_h
+            }
+
+            rgba.push(clamp_u8_i64(rf.to_i64()))
+            rgba.push(clamp_u8_i64(gf.to_i64()))
+            rgba.push(clamp_u8_i64(bf.to_i64()))
+            rgba.push(255)
+        }
+    }
+
+    grid_from_rgba(rgba, w, h, w * 8, h * 16, 1.15)
+}

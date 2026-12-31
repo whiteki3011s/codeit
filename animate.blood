@@ -1,0 +1,393 @@
+namespace codepic
+
+/// Animation modes that transform a `CodeGrid` over normalized time `t`.
+@derive(Copy, Eq, Show)
+pub enum AnimMode {
+    Matrix,
+    Typewriter,
+    Wave,
+    Glitch,
+    Pulse,
+    Spiral,
+    Scanner,
+    Scatter,
+}
+
+pub fn AnimMode.name(m: AnimMode) -> str {
+    match m {
+        .Matrix => "matrix",
+        .Typewriter => "typewriter",
+        .Wave => "wave",
+        .Glitch => "glitch",
+        .Pulse => "pulse",
+        .Spiral => "spiral",
+        .Scanner => "scanner",
+        .Scatter => "scatter",
+    }
+}
+
+pub fn AnimMode.parse(s: str) -> Option<AnimMode> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    match lo {
+        "matrix" | "rain" => .Some(.Matrix),
+        "typewriter" | "type" => .Some(.Typewriter),
+        "wave" | "ripple" => .Some(.Wave),
+        "glitch" | "tear" => .Some(.Glitch),
+        "pulse" | "breathe" => .Some(.Pulse),
+        "spiral" | "vortex" => .Some(.Spiral),
+        "scanner" | "scan" | "radar" => .Some(.Scanner),
+        "scatter" | "assemble" => .Some(.Scatter),
+        _ => .None,
+    }
+}
+
+pub fn AnimMode.all() -> Vec<AnimMode> {
+    [.Matrix, .Typewriter, .Wave, .Glitch, .Pulse, .Spiral, .Scanner, .Scatter]
+}
+
+/// One animated output glyph with its final RGB color.
+@derive(Copy, Eq, Show)
+pub struct FrameCell {
+    pub ch: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Rendering configuration shared across animations, ANSI, and exports.
+@derive(Copy, Eq, Show)
+pub struct RenderConfig {
+    pub mode: AnimMode = .Matrix,
+    pub palette: Palette = .Syntax,
+    pub theme: Theme = .Truecolor,
+    pub invert: bool = false,
+}
+
+/// Computes a single animated frame buffer of length `grid.w * grid.h`
+/// for continuous time `t` (in seconds; loops cleanly every ~4-6s per mode).
+pub fn render_frame(grid: CodeGrid, cfg: RenderConfig, t: f64, frame_idx: u64) -> Vec<FrameCell> {
+    let n = grid.w.to_u64() * grid.h.to_u64()
+    let out: Vec<FrameCell> = Vec.filled(n, FrameCell { ch: ' ', r: 0, g: 0, b: 0 })
+    let wf = grid.w.to_f64()
+    let hf = grid.h.to_f64()
+
+    match cfg.mode {
+        .Matrix => anim_matrix(grid, cfg, t, frame_idx, wf, hf, mut out),
+        .Typewriter => anim_typewriter(grid, cfg, t, frame_idx, wf, hf, mut out),
+        .Wave => anim_wave(grid, cfg, t, frame_idx, wf, hf, mut out),
+        .Glitch => anim_glitch(grid, cfg, t, frame_idx, wf, hf, mut out),
+        .Pulse => anim_pulse(grid, cfg, t, wf, hf, mut out),
+        .Spiral => anim_spiral(grid, cfg, t, frame_idx, wf, hf, mut out),
+        .Scanner => anim_scanner(grid, cfg, t, frame_idx, wf, hf, mut out),
+        .Scatter => anim_scatter(grid, cfg, t, frame_idx, wf, hf, mut out),
+    }
+    out
+}
+
+priv fn base_cell(grid: CodeGrid, cfg: RenderConfig, x: u32, y: u32) -> (u8, Rgb) {
+    let c = grid.at(x, y)
+    let ch = pick_symbol(cfg.palette, c.lum, c.edge, c.edge_dir, x, y, grid.w, cfg.invert)
+    let col = theme_rgb(cfg.theme, c.r, c.g, c.b, c.lum)
+    (ch, col)
+}
+
+priv fn set_cell(mut out: Vec<FrameCell>, w: u32, x: u32, y: u32, ch: u8, col: Rgb) {
+    let idx = y.to_u64() * w.to_u64() + x.to_u64()
+    out[idx] = FrameCell { ch: ch, r: col.r, g: col.g, b: col.b }
+}
+
+/// Matrix Rain: falling symbol streams lock in the photo's glyphs and color.
+priv fn anim_matrix(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    _wf: f64,
+    hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let cycle = std.f64.rem_euclid(t, 5.0)
+    for x in 0..grid.w {
+        let seed = std.rand.splitmix_word(0x4D415458, x.to_u64())
+        let speed = 12.0 + (seed % 18).to_f64()
+        let delay = ((seed / 19) % 100).to_f64() * 0.018
+        let head = (cycle - delay) * speed
+        let trail = 7.0 + ((seed / 7) % 8).to_f64()
+
+        for y in 0..grid.h {
+            let yf = y.to_f64()
+            let (ch, col) = base_cell(grid, cfg, x, y)
+            let dist = head - yf
+            if head < 0.0 || dist < 0.0 {
+                // Sparse background falling flicker before column arrives.
+                let fh = std.rand.splitmix_word(seed, y.to_u64() + frame_idx * 31)
+                if (fh % 11) == 0 {
+                    set_cell(mut out, grid.w, x, y, chaos_symbol(fh, cfg.palette), Rgb { r: 10, g: 55, b: 25 })
+                }
+            } else if dist < 1.2 {
+                let fh = std.rand.splitmix_word(seed, y.to_u64() + frame_idx * 73)
+                set_cell(mut out, grid.w, x, y, chaos_symbol(fh, cfg.palette), Rgb { r: 215, g: 255, b: 225 })
+            } else if dist < trail {
+                let mix = dist / trail
+                let fh = std.rand.splitmix_word(seed, y.to_u64() + frame_idx * 17)
+                let rain_col = lerp_rgb(Rgb { r: 30, g: 255, b: 95 }, col, mix)
+                let glyph = if mix < 0.45 { chaos_symbol(fh, cfg.palette) } else { ch }
+                set_cell(mut out, grid.w, x, y, glyph, rain_col)
+            } else {
+                // Gentle phosphor shimmer after settling.
+                let shimmer = 0.92 + 0.14 * std.f64.sin(t * 2.5 + yf * 0.3 + x.to_f64() * 0.15)
+                let clamped_s = if head > hf + trail + 12.0 { shimmer } else { 1.0 }
+                set_cell(mut out, grid.w, x, y, ch, scale_rgb(col, clamped_s))
+            }
+        }
+    }
+}
+
+/// Typewriter: prints the photo row-by-row with a glowing cursor & decode jitter.
+priv fn anim_typewriter(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    _wf: f64,
+    _hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let total = (grid.w.to_u64() * grid.h.to_u64()).to_f64()
+    let phase = std.f64.rem_euclid(t / 4.5, 1.0)
+    let reveal_frac = std.f64.clamp(phase * 1.25, 0.0, 1.0)
+    let cursor_pos = (reveal_frac * total).to_u64()
+    let blink_on = (frame_idx % 6) < 3
+
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let idx = y.to_u64() * grid.w.to_u64() + x.to_u64()
+            let (ch, col) = base_cell(grid, cfg, x, y)
+            if idx < cursor_pos {
+                let age = cursor_pos - idx
+                if age < 14 {
+                    let h = std.rand.splitmix_word(0x7172, idx + frame_idx * 19)
+                    let tint = lerp_rgb(Rgb { r: 255, g: 255, b: 255 }, col, age.to_f64() / 14.0)
+                    let g = if age < 5 { chaos_symbol(h, cfg.palette) } else { ch }
+                    set_cell(mut out, grid.w, x, y, g, tint)
+                } else {
+                    set_cell(mut out, grid.w, x, y, ch, col)
+                }
+            } else if idx == cursor_pos && blink_on {
+                set_cell(mut out, grid.w, x, y, '_', Rgb { r: 120, g: 255, b: 190 })
+            }
+        }
+    }
+}
+
+/// Wave Ripple: concentric sinusoidal shimmer radiating from image center.
+priv fn anim_wave(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    wf: f64,
+    hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let max_d = std.f64.hypot(cx, cy)
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let dx = x.to_f64() - cx
+            let dy = (y.to_f64() - cy) * 1.9
+            let dist = std.f64.hypot(dx, dy)
+            let wave = std.f64.sin(dist * 0.65 - t * 4.2)
+            let sx_f = x.to_f64() + wave * 1.35 * (dist / (max_d + 1.0))
+            let sx_i = sx_f.to_i64()
+            let sx: u32 = if sx_i < 0 { 0 } else if sx_i >= grid.w.to_i64() { grid.w - 1 } else { sx_i.to_u32() }
+
+            let c = grid.at(sx, y)
+            let lum_shift = clamp_u8_i64(c.lum.to_i64() + (wave * 42.0).to_i64())
+            let col = scale_rgb(theme_rgb(cfg.theme, c.r, c.g, c.b, lum_shift), 0.78 + 0.45 * (wave * 0.5 + 0.5))
+            let ch = if wave > 0.88 {
+                chaos_symbol(std.rand.splitmix_word(0x57415645, x.to_u64() + y.to_u64() * 97 + frame_idx), cfg.palette)
+            } else {
+                pick_symbol(cfg.palette, lum_shift, c.edge, c.edge_dir, sx, y, grid.w, cfg.invert)
+            }
+            set_cell(mut out, grid.w, x, y, ch, col)
+        }
+    }
+}
+
+/// Glitch Decode: scanline slices, RGB channel split, and random token bursts.
+priv fn anim_glitch(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    _wf: f64,
+    _hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let burst = std.f64.sin(t * 3.7) > 0.35 || (frame_idx % 9) == 0
+    let split: i64 = if burst { 2 } else { 1 }
+    for y in 0..grid.h {
+        let rh = std.rand.splitmix_word(0x676C6974, y.to_u64() + (frame_idx / 2) * 131)
+        let tear = burst && (rh % 7) == 0
+        let shift: i64 = if tear { (rh % 9).to_i64() - 4 } else { 0 }
+
+        for x in 0..grid.w {
+            let sx_i = x.to_i64() + shift
+            let sx = ((sx_i % grid.w.to_i64() + grid.w.to_i64()) % grid.w.to_i64()).to_u32()
+            let rx = ((x.to_i64() + shift - split + grid.w.to_i64()) % grid.w.to_i64()).to_u32()
+            let bx = ((x.to_i64() + shift + split + grid.w.to_i64()) % grid.w.to_i64()).to_u32()
+
+            let cr = grid.at(rx, y)
+            let cg = grid.at(sx, y)
+            let cb = grid.at(bx, y)
+
+            let mixed = if cfg.theme == .Truecolor {
+                Rgb { r: cr.r, g: cg.g, b: cb.b }
+            } else {
+                theme_rgb(cfg.theme, cr.r, cg.g, cb.b, cg.lum)
+            }
+            let ch_hash = std.rand.splitmix_word(rh, x.to_u64() + frame_idx * 13)
+            let ch = if tear && (ch_hash % 3) == 0 {
+                chaos_symbol(ch_hash, cfg.palette)
+            } else {
+                pick_symbol(cfg.palette, cg.lum, cg.edge, cg.edge_dir, sx, y, grid.w, cfg.invert)
+            }
+            let col = if tear && (ch_hash % 5) == 0 {
+                lerp_rgb(mixed, Rgb { r: 255, g: 55, b: 140 }, 0.65)
+            } else {
+                mixed
+            }
+            set_cell(mut out, grid.w, x, y, ch, col)
+        }
+    }
+}
+
+/// Pulse Breathe: smooth luminance pulse with luminous edge emphasis.
+priv fn anim_pulse(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    wf: f64,
+    hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let breath = 0.5 + 0.5 * std.f64.sin(t * 2.2)
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let c = grid.at(x, y)
+            let d = std.f64.hypot((x.to_f64() - cx) / (wf + 1.0), (y.to_f64() - cy) / (hf + 1.0))
+            let radial = 0.5 + 0.5 * std.f64.cos(d * 8.5 - t * 2.8)
+            let edge_boost = if c.edge > 45 { 0.45 * breath } else { 0.0 }
+            let gain = 0.62 + 0.42 * breath + 0.25 * radial + edge_boost
+            let col = scale_rgb(theme_rgb(cfg.theme, c.r, c.g, c.b, c.lum), gain)
+            let ch = pick_symbol(cfg.palette, c.lum, c.edge, c.edge_dir, x, y, grid.w, cfg.invert)
+            set_cell(mut out, grid.w, x, y, ch, col)
+        }
+    }
+}
+
+/// Spiral Reveal: symbols materialize outward along a swirling polar spiral.
+priv fn anim_spiral(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    wf: f64,
+    hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let phase = std.f64.rem_euclid(t / 4.2, 1.0)
+    let reveal = std.f64.clamp(phase * 1.25, 0.0, 1.15)
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let max_r = std.f64.hypot(cx, cy * 1.9)
+
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let dx = x.to_f64() - cx
+            let dy = (y.to_f64() - cy) * 1.9
+            let r_norm = std.f64.hypot(dx, dy) / (max_r + 0.001)
+            let ang = (std.f64.atan2(dy, dx) + std.f64.PI) / std.f64.TAU
+            let key = std.f64.clamp(r_norm * 0.86 + ang * 0.14, 0.0, 1.0)
+            let (ch, col) = base_cell(grid, cfg, x, y)
+            let delta = reveal - key
+            if delta >= 0.06 {
+                set_cell(mut out, grid.w, x, y, ch, col)
+            } else if delta >= 0.0 {
+                let h = std.rand.splitmix_word(0x53504952, x.to_u64() + y.to_u64() * 79 + frame_idx * 17)
+                let glow = lerp_rgb(Rgb { r: 90, g: 245, b: 255 }, col, delta / 0.06)
+                set_cell(mut out, grid.w, x, y, chaos_symbol(h, cfg.palette), glow)
+            }
+        }
+    }
+}
+
+/// Scanner: a bright CRT/radar beam sweeps down lighting and mutating symbols.
+priv fn anim_scanner(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    _wf: f64,
+    hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let phase = std.f64.rem_euclid(t * 0.42, 1.0)
+    let beam_y = phase * (hf + 6.0) - 3.0
+    for y in 0..grid.h {
+        let dist = std.f64.abs(y.to_f64() - beam_y)
+        for x in 0..grid.w {
+            let (ch, col) = base_cell(grid, cfg, x, y)
+            if dist < 1.1 {
+                let h = std.rand.splitmix_word(0x5343414E, x.to_u64() + y.to_u64() * 53 + frame_idx * 29)
+                let beam_col = lerp_rgb(col, Rgb { r: 235, g: 255, b: 255 }, 0.85)
+                set_cell(mut out, grid.w, x, y, chaos_symbol(h, cfg.palette), beam_col)
+            } else if dist < 4.5 {
+                let fade = 1.0 - dist / 4.5
+                let glow_col = lerp_rgb(col, Rgb { r: 55, g: 245, b: 215 }, fade * 0.55)
+                set_cell(mut out, grid.w, x, y, ch, scale_rgb(glow_col, 1.0 + fade * 0.35))
+            } else {
+                // Dimmer ambient phosphor outside the beam.
+                set_cell(mut out, grid.w, x, y, ch, scale_rgb(col, 0.58))
+            }
+        }
+    }
+}
+
+/// Scatter Assemble: coding symbols fly in from deterministic random offsets
+/// and lock cleanly into the target photo.
+priv fn anim_scatter(
+    grid: CodeGrid,
+    cfg: RenderConfig,
+    t: f64,
+    frame_idx: u64,
+    wf: f64,
+    hf: f64,
+    mut out: Vec<FrameCell>,
+) {
+    let phase = std.f64.rem_euclid(t / 4.0, 1.0)
+    let raw = std.f64.clamp(phase * 1.4, 0.0, 1.0)
+    // Smooth cubic ease-out assembly.
+    let inv = 1.0 - raw
+    let ease = 1.0 - inv * inv * inv
+
+    for y in 0..grid.h {
+        for x in 0..grid.w {
+            let h = std.rand.splitmix_word(0x53434154, y.to_u64() * 409 + x.to_u64() * 17)
+            let ox = ((h % 1000).to_f64() / 1000.0 - 0.5) * wf * 1.15
+            let oy = (((h / 1000) % 1000).to_f64() / 1000.0 - 0.5) * hf * 1.15
+            let px = (x.to_f64() + ox * (1.0 - ease)).to_i64()
+            let py = (y.to_f64() + oy * (1.0 - ease)).to_i64()
+            if px >= 0 && px < grid.w.to_i64() && py >= 0 && py < grid.h.to_i64() {
+                let (ch, col) = base_cell(grid, cfg, x, y)
+                let glyph = if ease < 0.72 { chaos_symbol(h + frame_idx, cfg.palette) } else { ch }
+                let bright = lerp_rgb(scale_rgb(col, 0.75), col, ease)
+                set_cell(mut out, grid.w, px.to_u32(), py.to_u32(), glyph, bright)
+            }
+        }
+    }
+}
